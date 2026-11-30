@@ -21,6 +21,7 @@ import com.qbitcore.booklip.settings.SettingsRepository
 import com.qbitcore.booklip.settings.TtsPrefs
 import java.text.BreakIterator
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,15 +93,19 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     private var engineVoices: List<Voice> = emptyList()
     /** What "Automatic" speaks the open book with; null = by the text's script. */
     private var automaticEngineVoice: Voice? = null
-    /** [bookVoices] of the open book: the voices a pick is remembered for. */
-    private var bookVoiceNames: Set<String> = emptySet()
-
     /** The open book's language (`LanguageDetector` code), null when unknown. */
     private var bookLanguage: String? = null
     /** Voice picked for books of unknown language (the pre-detection preference). */
     private var globalVoice: String? = null
     /** Voice picked per book language, so one pick covers every book in it. */
     private var languageVoices: Map<String, String> = emptyMap()
+    /**
+     * Completes once the saved voice / speed / pitch are read. Until then the
+     * selection is left alone and nothing is written back, so an early
+     * refresh or change can't overwrite what was saved with the defaults.
+     */
+    private val prefsLoaded = CompletableDeferred<Unit>()
+    private var prefsLoadStarted = false
     private var sleepJob: Job? = null
 
     private var text: String = ""
@@ -131,12 +136,17 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     /** Starts the engine if needed. Cheap to call repeatedly. */
     fun prepare() {
         if (engine != null) return
-        scope.launch {
-            val prefs = settings.ttsPrefs.first()
-            globalVoice = prefs.voiceName
-            languageVoices = settings.ttsLanguageVoices.first()
-            _state.update { it.copy(rate = prefs.rate, pitch = prefs.pitch) }
-            refreshVoices()
+        if (!prefsLoadStarted) {
+            prefsLoadStarted = true
+            scope.launch {
+                val prefs = settings.ttsPrefs.first()
+                globalVoice = prefs.voiceName
+                // Keep a pick made while this was loading.
+                languageVoices = settings.ttsLanguageVoices.first() + languageVoices
+                _state.update { it.copy(rate = prefs.rate, pitch = prefs.pitch) }
+                prefsLoaded.complete(Unit)
+                refreshVoices()
+            }
         }
         engine = TextToSpeech(appContext) { status ->
             main.post {
@@ -163,6 +173,21 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         refreshVoices()
     }
 
+    /**
+     * The open book's language became known only now (detected when speech
+     * started). A voice picked a moment ago, under "unknown language", carries
+     * over to that language unless the language already has its own pick.
+     */
+    private fun languageDetected(code: String) {
+        val picked = _state.value.selectedVoiceName
+        setBookLanguage(code)
+        if (picked != null && prefsLoaded.isCompleted && code !in languageVoices &&
+            _state.value.voices.any { it.name == picked }
+        ) {
+            setVoice(picked)
+        }
+    }
+
     private fun refreshVoices() {
         // Offline, installed voices only.
         var all = runCatching { engine?.voices }.getOrNull().orEmpty().filter { voice ->
@@ -180,7 +205,6 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         // Only the book's language in its main region, as on iOS; the fixed
         // languages until the language is known (or no voice speaks it).
         val book = bookVoices(all)
-        bookVoiceNames = book.mapTo(HashSet()) { it.name }
         engineVoices = book.ifEmpty {
             all.filter { voice -> voice.locale.toLanguageTag().lowercase().let { tag -> PICKER_LANGUAGES.any { tag.startsWith(it) } } }
         }
@@ -188,10 +212,12 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         // The engine's quality rating, then latency; the first (by name) among equals.
         automaticEngineVoice = book.minWithOrNull(compareBy({ -it.quality }, { it.latency }))
         val remembered = bookLanguage?.let { languageVoices[it] } ?: globalVoice.takeIf { bookLanguage == null }
+        val loaded = prefsLoaded.isCompleted
         _state.update { s ->
             s.copy(
                 voices = voices,
-                selectedVoiceName = remembered?.takeIf { name -> voices.any { it.name == name } },
+                // Before the saved picks are read, keep whatever is shown.
+                selectedVoiceName = if (!loaded) s.selectedVoiceName else remembered?.takeIf { name -> voices.any { it.name == name } },
                 automaticVoice = automaticEngineVoice?.let { auto -> voices.firstOrNull { it.name == auto.name } },
             )
         }
@@ -263,7 +289,7 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     fun speak(text: String, from: Int) {
         prepare()
         // Book opened before its language was detected: decide now.
-        if (bookLanguage == null) LanguageDetector.detect(text).takeIf { it != LanguageDetector.UNDETERMINED }?.let(::setBookLanguage)
+        if (bookLanguage == null) LanguageDetector.detect(text).takeIf { it != LanguageDetector.UNDETERMINED }?.let(::languageDetected)
         this.text = text
         start(from.coerceIn(0, text.length))
     }
@@ -328,18 +354,19 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     fun setPitch(pitch: Float) = applyVoiceChange { it.copy(pitch = pitch) }
 
     /**
-     * A voice the user picked. It is remembered for the book's language when
-     * it is one of that language's voices (or "Automatic"); a fallback voice
-     * offered because none speaks the language is used for this book only.
-     * Books of unknown language share one choice.
+     * A voice the user picked, remembered for the book's language — also a
+     * fallback voice offered because none speaks the language, so the pick
+     * survives reopening the book. Books of unknown language share one choice.
      */
     fun setVoice(name: String?) {
         val language = bookLanguage
-        when {
-            language == null -> globalVoice = name
-            name == null || name in bookVoiceNames -> {
-                languageVoices = if (name == null) languageVoices - language else languageVoices + (language to name)
-                scope.launch { settings.setTtsVoiceFor(language, name) }
+        if (language == null) {
+            globalVoice = name
+        } else {
+            languageVoices = if (name == null) languageVoices - language else languageVoices + (language to name)
+            scope.launch {
+                prefsLoaded.await()
+                settings.setTtsVoiceFor(language, name)
             }
         }
         applyVoiceChange { it.copy(selectedVoiceName = name) }
@@ -348,7 +375,12 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     private fun applyVoiceChange(change: (TtsState) -> TtsState) {
         _state.update(change)
         val s = _state.value
-        scope.launch { settings.setTtsPrefs(TtsPrefs(globalVoice, s.rate, s.pitch)) }
+        scope.launch {
+            // Don't write the unread defaults over the saved voice.
+            prefsLoaded.await()
+            val now = _state.value
+            settings.setTtsPrefs(TtsPrefs(globalVoice, now.rate, now.pitch))
+        }
         // Already-queued utterances carry the old parameters: requeue from the
         // sentence being spoken so the change is heard right away.
         if (s.isPlaying) start(resumeOffset)

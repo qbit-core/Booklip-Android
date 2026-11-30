@@ -30,6 +30,13 @@ sign-in setup, [PLAY_STORE.md](PLAY_STORE.md) for the Google Play listing, and
 
 Compiled from the commit history, by date, newest first.
 
+#### 2026-11-30
+- **Version 0.9.5 (8).**
+- TTS settings are no longer lost: a voice picked for a book whose language
+  has no installed voice is remembered too, a pick made before the book's
+  language was detected carries over to that language, and saved voice /
+  speed / pitch can't be overwritten with defaults while they are loading.
+
 #### 2026-10-17
 - TTS voice list shows only the book's language in its main region (an
   English book lists en-US voices, not every English-speaking country), and
@@ -135,6 +142,13 @@ Compose(Material 3)로 작성했고 AndroidX 라이브러리와 플랫폼 SDK만
 ### 변경 이력
 
 커밋 기록을 날짜별로 정리한 것입니다(최신 날짜부터).
+
+#### 2026-11-30
+- **버전 0.9.5 (8).**
+- TTS 설정이 초기화되지 않도록 수정: 설치된 음성이 없는 언어의 책에서 고른
+  음성도 기억하고, 책 언어가 감지되기 전에 고른 음성은 그 언어의 선택으로
+  이어지며, 저장된 음성·속도·높낮이를 불러오는 중에 기본값으로 덮어쓰지
+  않습니다.
 
 #### 2026-10-17
 - TTS 음성 목록에 책 언어의 대표 지역 음성만 표시합니다 (영어 책이면 모든
