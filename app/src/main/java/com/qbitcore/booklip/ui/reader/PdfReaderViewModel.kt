@@ -363,6 +363,7 @@ class PdfReaderViewModel(private val app: BooklipApplication, private val bookId
     fun setTtsPitch(pitch: Float) = tts.setPitch(pitch)
     fun setTtsVoice(name: String?) = tts.setVoice(name)
     fun setTtsSleepTimer(minutes: Int?) = tts.setSleepTimer(minutes)
+    fun refreshTtsVoices() = tts.refreshVoiceList()
 
     fun updateSettings(transform: (ReadingSettings) -> ReadingSettings) {
         viewModelScope.launch { app.settingsRepository.update(transform) }

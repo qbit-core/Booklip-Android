@@ -28,15 +28,23 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import android.content.Intent
+import android.speech.tts.TextToSpeech
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.qbitcore.booklip.tts.TtsState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,8 +57,16 @@ fun TtsSheet(
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onSleepTimerChange: (Int?) -> Unit,
+    onRefreshVoices: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // Back from installing a voice in the engine's settings: list it.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) onRefreshVoices() }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp).navigationBarsPadding(),
@@ -82,6 +98,9 @@ fun TtsSheet(
             }
 
             PanelSection("Voice") {
+                state.missingVoiceLanguage?.let { code ->
+                    MissingVoiceNotice(code, state.voiceInstaller)
+                }
                 var expanded by remember { mutableStateOf(false) }
                 Box {
                     OutlinedButton(onClick = { expanded = true }) {
@@ -139,6 +158,32 @@ fun TtsSheet(
                 }
             }
         }
+    }
+}
+
+/**
+ * No installed voice speaks the book's language: say so, and open the
+ * engine's voice download (or the system TTS settings) to get one.
+ */
+@Composable
+private fun MissingVoiceNotice(code: String, installer: String?) {
+    val context = LocalContext.current
+    // The sheet is in English, so the language name is too ("Korean", not "한국어").
+    val language = java.util.Locale.forLanguageTag(code).getDisplayName(java.util.Locale.ENGLISH).ifBlank { code }
+    Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "No $language voice is installed, so this book can't be read in $language. Install one, then come back.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        TextButton(onClick = {
+            val install = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+                installer?.let(::setPackage)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val settings = Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(install) }.recoverCatching { context.startActivity(settings) }
+        }) { Text("Install $language voice") }
     }
 }
 

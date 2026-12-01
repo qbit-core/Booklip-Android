@@ -177,6 +177,12 @@ An EPUB image is one `U+FFFC` + `"\n\n"` in the text, as on iOS.
   background. The readers call `setBookLanguage(book.language)` on open; the
   per-language pick lives in DataStore `ttsVoice.<code>`, the old global
   `ttsVoice` only applies to books of unknown language.
+  **Every installed engine is bound** (default first): voices are listed from
+  all of them and speech goes to the chosen voice's engine — Samsung TTS often
+  has no Korean while Google TTS does. Samsung reports alpha-3 locales
+  (`kor_KOR`); compare voices via `languageOf` / `countryOf`, never
+  `voice.locale` directly. A book language no installed voice speaks sets
+  `TtsState.missingVoiceLanguage` (sheet shows an install button).
 - **PDF.** Pages are rendered with `PdfRenderer` (one open page at a time,
   all access under `rendererMutex`; bitmaps are dropped, never recycled,
   because a frame may still be drawing them). The text layer

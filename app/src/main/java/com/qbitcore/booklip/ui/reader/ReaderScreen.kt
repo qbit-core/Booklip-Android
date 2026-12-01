@@ -297,6 +297,7 @@ fun ReaderScreen(vm: ReaderViewModel, onClose: () -> Unit) {
                 onRateChange = vm::setTtsRate,
                 onPitchChange = vm::setTtsPitch,
                 onSleepTimerChange = vm::setTtsSleepTimer,
+                onRefreshVoices = vm::refreshTtsVoices,
                 onDismiss = { showTts = false },
             )
         }

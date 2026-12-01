@@ -58,6 +58,10 @@ data class TtsState(
     /** The voice "Automatic" uses for the open book, when it is one voice. */
     val automaticVoice: TtsVoice? = null,
     val sleepMinutes: Int? = null,
+    /** The book's language when no installed voice speaks it (the picker then offers others). */
+    val missingVoiceLanguage: String? = null,
+    /** Engine package whose voice download covers [missingVoiceLanguage], if any lists it. */
+    val voiceInstaller: String? = null,
     /** The sentence being spoken, in the book's text. null when stopped. */
     val spokenRange: CharRange? = null,
     val title: String = "Booklip",
@@ -89,8 +93,21 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     private val _state = MutableStateFlow(TtsState())
     val state: StateFlow<TtsState> = _state
 
+    /**
+     * The device's default engine. Every other installed engine is bound
+     * too ([extraEngines]): a default engine without a voice for the book's
+     * language (Samsung TTS often has no Korean) shouldn't stop the book from
+     * being read in its language by another engine (Google's).
+     */
     private var engine: TextToSpeech? = null
+    private val extraEngines = LinkedHashMap<String, TextToSpeech>()
+    private val readyEngines = HashSet<TextToSpeech>()
+    /** Which engine each listed voice belongs to, by voice name. */
+    private var voiceOwners: Map<String, TextToSpeech> = emptyMap()
+    /** The engine the queued speech went to. */
+    private var speakingEngine: TextToSpeech? = null
     private var engineVoices: List<Voice> = emptyList()
+    private var voiceRetries = 0
     /** What "Automatic" speaks the open book with; null = by the text's script. */
     private var automaticEngineVoice: Voice? = null
     /** The open book's language (`LanguageDetector` code), null when unknown. */
@@ -155,12 +172,68 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
                     _state.update { it.copy(unavailable = true) }
                     return@post
                 }
-                tts.setOnUtteranceProgressListener(listener)
-                tts.setAudioAttributes(AUDIO_ATTRIBUTES)
-                refreshVoices()
+                setUp(tts)
                 _state.update { it.copy(isReady = true, unavailable = false) }
+                refreshVoices()
+                bindOtherEngines(tts)
             }
         }
+    }
+
+    private fun setUp(tts: TextToSpeech) {
+        tts.setOnUtteranceProgressListener(listener)
+        tts.setAudioAttributes(AUDIO_ATTRIBUTES)
+        readyEngines += tts
+    }
+
+    /** Binds every installed engine besides the default one, for its voices. */
+    private fun bindOtherEngines(primary: TextToSpeech) {
+        val default = runCatching { primary.defaultEngine }.getOrNull()
+        val others = runCatching { primary.engines }.getOrNull().orEmpty().map { it.name }.filter { it != default }
+        for (name in others) {
+            if (name in extraEngines) continue
+            var bound: TextToSpeech? = null
+            bound = TextToSpeech(appContext, { status ->
+                main.post {
+                    val tts = bound ?: return@post
+                    if (status == TextToSpeech.SUCCESS) {
+                        setUp(tts)
+                        refreshVoices()
+                    } else {
+                        extraEngines.remove(name)
+                        runCatching { tts.shutdown() }
+                    }
+                }
+            }, name)
+            extraEngines[name] = bound
+        }
+    }
+
+    /** Voices of every bound engine, default engine first, with their owners. */
+    private fun allEngineVoices(): List<Pair<Voice, TextToSpeech>> =
+        listOfNotNull(engine).plus(extraEngines.values).filter { it in readyEngines }.flatMap { tts ->
+            runCatching { tts.voices }.getOrNull().orEmpty().map { it to tts }
+        }
+
+    private fun packageOf(tts: TextToSpeech): String? =
+        extraEngines.entries.firstOrNull { it.value === tts }?.key ?: runCatching { tts.defaultEngine }.getOrNull()
+
+    /** Reads the engines' voices again — e.g. back from installing one. */
+    fun refreshVoiceList() {
+        if (engine == null) return
+        // An engine bound before its voice was installed may not report it; rebind the others.
+        if (_state.value.missingVoiceLanguage != null) {
+            extraEngines.values.forEach { tts -> readyEngines -= tts; runCatching { tts.shutdown() } }
+            extraEngines.clear()
+            engine?.let(::bindOtherEngines)
+        }
+        refreshVoices()
+    }
+
+    /** Stops every engine: the one speaking may not be the default. */
+    private fun stopEngines() {
+        engine?.stop()
+        extraEngines.values.forEach { runCatching { it.stop() } }
     }
 
     /**
@@ -189,28 +262,48 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     }
 
     private fun refreshVoices() {
-        // Offline, installed voices only.
-        var all = runCatching { engine?.voices }.getOrNull().orEmpty().filter { voice ->
-            !voice.isNetworkConnectionRequired &&
-                voice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
-        }.sortedWith(compareBy({ it.locale.toLanguageTag() }, { it.name }))
+        val everything = allEngineVoices()
+        val owned = everything
+            .filter { (voice, _) -> voice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true }
+            .distinctBy { (voice, _) -> voice.name }   // the default engine's voice wins a name clash
+        val owners = owned.associate { (voice, tts) -> voice.name to tts }
+        voiceOwners = owners
+        val engineOrder = owned.map { it.second }.distinct()
+        val installed = owned.map { it.first }
+        // Some engines (Samsung's) report no voices right after binding:
+        // ask again shortly instead of leaving the picker empty for good.
+        if (installed.isEmpty() && engine != null && _state.value.isReady && voiceRetries < MAX_VOICE_RETRIES) {
+            voiceRetries++
+            main.postDelayed({ refreshVoices() }, 500)
+        }
+        // Offline voices, unless the engine has only network ones.
+        val offline = installed.filter { !it.isNetworkConnectionRequired }
+        var all = offline.ifEmpty { installed }
+            .sortedWith(compareBy({ tagOf(it) }, { engineOrder.indexOf(owners[it.name]) }, { it.name }))
         // The engine's own entry for "the language's default voice" repeats one
         // of the others; list it only when it is all there is.
-        val hasNamed = all.groupBy { it.locale.language }.mapValues { (_, list) -> list.any { !isLanguageDefault(it) } }
-        all = all.filter { !(isLanguageDefault(it) && hasNamed[it.locale.language] == true) }
+        val hasNamed = all.groupBy { voiceLanguage(it) }.mapValues { (_, list) -> list.any { !isLanguageDefault(it) } }
+        all = all.filter { !(isLanguageDefault(it) && hasNamed[voiceLanguage(it)] == true) }
         // Named over every installed voice in this fixed order, so a voice keeps
         // its name whichever book is open.
         val used = HashSet<String>()
-        val labels = all.associate { voice -> voice.name to "${personName(voice, used)}  (${voice.locale.toLanguageTag()})" }
+        val labels = all.associate { voice -> voice.name to "${personName(voice, used)}  (${tagOf(voice)})" }
         // Only the book's language in its main region, as on iOS; the fixed
         // languages until the language is known (or no voice speaks it).
         val book = bookVoices(all)
         engineVoices = book.ifEmpty {
-            all.filter { voice -> voice.locale.toLanguageTag().lowercase().let { tag -> PICKER_LANGUAGES.any { tag.startsWith(it) } } }
+            all.filter { voice -> tagOf(voice).lowercase().let { tag -> PICKER_LANGUAGES.any { tag.startsWith(it) } } }
+                .ifEmpty { all }   // never an empty picker while voices are installed
         }
         val voices = engineVoices.map { TtsVoice(it.name, labels.getValue(it.name)) }
+        // A known language nothing speaks: offer the engine that can download it.
+        val missing = bookLanguage?.takeIf { book.isEmpty() && engine != null && engine in readyEngines }
+        val installer = missing?.let { code ->
+            val base = LanguageDetector.baseCode(code)
+            everything.firstOrNull { (voice, _) -> voiceLanguage(voice) == base }?.second?.let(::packageOf)
+        } ?: missing?.let { engine?.let(::packageOf) }
         // The engine's quality rating, then latency; the first (by name) among equals.
-        automaticEngineVoice = book.minWithOrNull(compareBy({ -it.quality }, { it.latency }))
+        automaticEngineVoice = book.minWithOrNull(compareBy({ -it.quality }, { engineOrder.indexOf(owners[it.name]) }, { it.latency }))
         val remembered = bookLanguage?.let { languageVoices[it] } ?: globalVoice.takeIf { bookLanguage == null }
         val loaded = prefsLoaded.isCompleted
         _state.update { s ->
@@ -219,6 +312,8 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
                 // Before the saved picks are read, keep whatever is shown.
                 selectedVoiceName = if (!loaded) s.selectedVoiceName else remembered?.takeIf { name -> voices.any { it.name == name } },
                 automaticVoice = automaticEngineVoice?.let { auto -> voices.firstOrNull { it.name == auto.name } },
+                missingVoiceLanguage = missing,
+                voiceInstaller = installer,
             )
         }
     }
@@ -234,24 +329,34 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         val base = LanguageDetector.baseCode(code)
         val region = runCatching { ULocale.addLikelySubtags(ULocale.forLanguageTag(code)).country }.getOrDefault("")
         if (region.isNotEmpty()) {
-            val main = all.filter { voiceLanguage(it) == base && it.locale.country == region }
+            val main = all.filter { voiceLanguage(it) == base && countryOf(it) == region }
             if (main.isNotEmpty()) return main
         }
         // Hong Kong voices speak Cantonese, not the Mandarin a zh book is written in.
         val sameLanguage = all.filter {
-            voiceLanguage(it) == base && it.locale.language != "yue" && !(base == "zh" && it.locale.country == "HK")
+            voiceLanguage(it) == base && languageOf(it) != "yue" && !(base == "zh" && countryOf(it) == "HK")
         }
-        return sameLanguage.groupBy { it.locale.country }.maxByOrNull { it.value.size }?.value.orEmpty()
+        return sameLanguage.groupBy { countryOf(it) }.maxByOrNull { it.value.size }?.value.orEmpty()
     }
 
     /** The voice's language, with Mandarin / Cantonese engine codes folded into "zh". */
-    private fun voiceLanguage(voice: Voice): String = when (val language = voice.locale.language) {
+    private fun voiceLanguage(voice: Voice): String = when (val language = languageOf(voice)) {
         "cmn", "yue" -> "zh"
         "nb", "nn" -> "no"
         else -> language
     }
 
-    private fun isLanguageDefault(voice: Voice): Boolean = voice.name.endsWith("-language", ignoreCase = true)
+    /**
+     * The voice's language as a two-letter code. Some engines (Samsung's)
+     * give voices ISO 639-2 / 3166 alpha-3 locales such as kor-KOR.
+     */
+    private fun languageOf(voice: Voice): String = voice.locale.language.let { ISO3_LANGUAGES[it] ?: it }
+    private fun countryOf(voice: Voice): String = voice.locale.country.let { ISO3_COUNTRIES[it] ?: it }
+    private fun tagOf(voice: Voice): String = listOf(languageOf(voice), countryOf(voice)).filter { it.isNotEmpty() }.joinToString("-")
+
+    // Google: "ko-KR-language"; Samsung: "en-US-default".
+    private fun isLanguageDefault(voice: Voice): Boolean =
+        voice.name.endsWith("-language", ignoreCase = true) || voice.name.endsWith("-default", ignoreCase = true)
 
     /**
      * Android voices have no names, only engine ids such as
@@ -295,7 +400,7 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     }
 
     private fun start(offset: Int) {
-        val tts = engine ?: return
+        engine ?: return
         if (!_state.value.isReady) {
             // Engine still binding: try again shortly.
             main.postDelayed({ if (text.isNotEmpty() && !_state.value.unavailable) start(offset) }, 200)
@@ -303,7 +408,8 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         }
         generation++
         queue.clear()
-        tts.stop()
+        stopEngines()
+        speakingEngine = engineFor(offset)
         cursor = offset
         resumeOffset = offset
         audioManager.requestAudioFocus(focusRequest)
@@ -327,7 +433,7 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         if (!_state.value.isPlaying) return
         generation++
         queue.clear()
-        engine?.stop()
+        stopEngines()
         _state.update { it.copy(isPlaying = false, isPaused = true) }
     }
 
@@ -339,7 +445,7 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
     fun stop() {
         generation++
         queue.clear()
-        engine?.stop()
+        stopEngines()
         text = ""
         resumeOnFocusGain = false
         audioManager.abandonAudioFocusRequest(focusRequest)
@@ -476,7 +582,7 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
 
     /** Hands chunks to the engine until [QUEUE_DEPTH] are queued (or the text runs out). */
     private fun fillQueue(flush: Boolean = false) {
-        val tts = engine ?: return
+        val tts = speakingEngine ?: engine ?: return
         var first = flush
         while (queue.size < QUEUE_DEPTH) {
             val range = nextChunkRange(cursor) ?: break
@@ -496,11 +602,26 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         }
     }
 
+    private fun chosenVoice(): Voice? =
+        _state.value.selectedVoiceName?.let { name -> engineVoices.firstOrNull { it.name == name } } ?: automaticEngineVoice
+
+    /**
+     * The engine to speak with: the chosen voice's; with no voice (language
+     * unknown), the first engine that can speak the text's script.
+     */
+    private fun engineFor(offset: Int): TextToSpeech? {
+        chosenVoice()?.let { voice -> voiceOwners[voice.name]?.let { return it } }
+        val locale = if (containsHangul(text, offset, minOf(text.length, offset + 200))) Locale.KOREAN else Locale.US
+        return listOfNotNull(engine).plus(extraEngines.values).filter { it in readyEngines }
+            .firstOrNull { runCatching { it.isLanguageAvailable(locale) }.getOrDefault(-2) >= TextToSpeech.LANG_AVAILABLE }
+            ?: engine
+    }
+
     private fun applyVoice(tts: TextToSpeech, locale: Locale) {
         val s = _state.value
         tts.setSpeechRate(s.rate)
         tts.setPitch(s.pitch)
-        val voice = s.selectedVoiceName?.let { name -> engineVoices.firstOrNull { it.name == name } } ?: automaticEngineVoice
+        val voice = chosenVoice()?.takeIf { voiceOwners[it.name] === tts }
         runCatching {
             if (voice != null) tts.voice = voice
             else if (tts.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) tts.language = locale
@@ -562,6 +683,13 @@ class TtsController(context: Context, private val settings: SettingsRepository) 
         private const val QUEUE_DEPTH = 3
 
         /** Language-tag prefixes offered until the book's language is known, as on iOS. */
+        private const val MAX_VOICE_RETRIES = 10
+        private val ISO3_LANGUAGES: Map<String, String> = Locale.getISOLanguages().mapNotNull { code ->
+            runCatching { Locale(code).isO3Language }.getOrNull()?.takeIf { it.isNotEmpty() && it != code }?.let { it to code }
+        }.toMap()
+        private val ISO3_COUNTRIES: Map<String, String> = Locale.getISOCountries().mapNotNull { code ->
+            runCatching { Locale("", code).isO3Country }.getOrNull()?.takeIf { it.isNotEmpty() && it != code }?.let { it to code }
+        }.toMap()
         private val PICKER_LANGUAGES = listOf("en-us", "ko", "ja", "zh-cn", "zh-tw", "cmn-cn", "cmn-tw")
 
         // Google text-to-speech voice ids → display names.
