@@ -31,7 +31,7 @@ sign-in setup, [PLAY_STORE.md](PLAY_STORE.md) for the Google Play listing, and
 Compiled from the commit history, by date, newest first.
 
 #### 2026-11-30
-- **Version 0.9.6 (9).**
+- **Version 0.9.7 (10).**
 - TTS uses every installed engine, not just the default one, so a book is
   read by whichever engine has a voice in its language (e.g. Google TTS when
   Samsung TTS has none). Samsung TTS voices, which use three-letter language
@@ -150,7 +150,7 @@ Compose(Material 3)로 작성했고 AndroidX 라이브러리와 플랫폼 SDK만
 커밋 기록을 날짜별로 정리한 것입니다(최신 날짜부터).
 
 #### 2026-11-30
-- **버전 0.9.6 (9).**
+- **버전 0.9.7 (10).**
 - TTS가 기본 엔진뿐 아니라 설치된 모든 엔진을 사용해, 책 언어의 음성이 있는
   엔진으로 읽습니다(예: 삼성 TTS에 없으면 Google TTS). 세 글자 언어 코드를
   쓰는 삼성 TTS 음성도 목록에 나옵니다. 책 언어의 음성이 없으면 TTS 시트에
